@@ -6,7 +6,7 @@ Provides endpoints to run and view OPD day simulations.
 
 from fastapi import APIRouter
 from src.models import SimulationResult
-from src.services.simulation import run_simulation, OPDSimulator
+from src.services.simulation import run_simulation, get_last_simulation
 
 
 router = APIRouter(prefix="/simulation", tags=["Simulation"])
@@ -47,9 +47,10 @@ async def run_opd_simulation():
     description="Returns the event log from the last simulation run."
 )
 async def get_simulation_events():
-    """Get the list of events from the last simulation."""
-    simulator = OPDSimulator()
-    return {"events": simulator.events, "count": len(simulator.events)}
+    """Get the list of events from the last simulation (empty if none has run)."""
+    result = get_last_simulation()
+    events = result.events if result else []
+    return {"events": events, "count": len(events)}
 
 
 @router.post(

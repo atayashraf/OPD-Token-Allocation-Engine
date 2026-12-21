@@ -24,3 +24,7 @@ Thumbs.db
 
 # Logs
 *.log
+.vercel
+
+# Test cache
+.pytest_cache/

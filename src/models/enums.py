@@ -30,9 +30,11 @@ class TokenStatus(str, Enum):
     
     State transitions:
     - WAITING -> CALLED -> COMPLETED (normal flow)
-    - WAITING -> CANCELLED (patient cancels)
+    - WAITLISTED -> WAITING (a seat frees up in a full slot)
+    - WAITLISTED/WAITING/CALLED -> CANCELLED (patient cancels)
     - WAITING/CALLED -> NO_SHOW (patient doesn't appear)
     """
+    WAITLISTED = "waitlisted"    # Slot was full; waiting for a seat to free up
     WAITING = "waiting"          # Token issued, patient waiting
     CALLED = "called"            # Patient called to consultation room
     COMPLETED = "completed"      # Consultation finished

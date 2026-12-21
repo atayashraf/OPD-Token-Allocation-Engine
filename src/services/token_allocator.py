@@ -19,8 +19,8 @@ ALGORITHM OVERVIEW
    - Rationale: Emergencies must be handled regardless of scheduling
 
 3. DYNAMIC REALLOCATION TRIGGERS:
-   - Cancellation: Frees slot, may pull from waitlist
-   - No-show: Similar to cancellation
+   - Cancellation: Frees a seat, promotes the next waitlisted token
+   - No-show: Same as cancellation
    - Delay: May cascade tokens to next available slot
    - Emergency: May bump lowest-priority waiting token
 
@@ -97,7 +97,18 @@ class TokenAllocator:
         If no data store provided, uses the global singleton.
         """
         self.store = data_store or get_data_store()
-        self._reallocation_log: list[dict] = []  # Track reallocations for reporting
+
+    def _log_move(self, kind: str, token: Token, from_slot: str, to_slot: str) -> None:
+        """Record a reallocation in the store so it outlives this allocator."""
+        self.store.add_reallocation({
+            "type": kind,
+            "token_id": token.id,
+            "token_number": token.token_number,
+            "patient_name": token.patient_name,
+            "from_slot": from_slot,
+            "to_slot": to_slot,
+            "timestamp": datetime.now().isoformat()
+        })
     
     # =========================================================================
     # TOKEN ALLOCATION
@@ -109,26 +120,46 @@ class TokenAllocator:
         patient_phone: str,
         slot_id: str,
         source: TokenSource,
-        notes: Optional[str] = None
+        notes: Optional[str] = None,
+        waitlist_if_full: bool = False
     ) -> Tuple[Token, int]:
         """
         Allocate a new token to a slot.
         
-        Returns: (Token, queue_position)
+        Returns: (Token, queue_position). For a waitlisted token the
+        position is its place on the slot's waitlist.
         
         Raises:
-            AllocationError: If slot is full or doesn't exist
+            AllocationError: If slot doesn't exist, or is full and
+            waitlist_if_full is False
         
         Algorithm:
         1. Validate slot exists
         2. Check capacity (unless emergency)
-        3. Create token with appropriate priority
+        3. Create token with appropriate priority (WAITLISTED if full)
         4. Calculate queue position
+        
+        The capacity check and token creation happen under one lock so
+        two concurrent requests cannot both take the last seat.
         
         Edge Cases:
         - Emergency: Always allocates, may exceed capacity
-        - Full slot: Raises error for non-emergency
+        - Full slot: Waitlists if requested, otherwise raises SLOT_FULL
         """
+        with self.store.lock:
+            return self._allocate_locked(
+                patient_name, patient_phone, slot_id, source, notes, waitlist_if_full
+            )
+
+    def _allocate_locked(
+        self,
+        patient_name: str,
+        patient_phone: str,
+        slot_id: str,
+        source: TokenSource,
+        notes: Optional[str],
+        waitlist_if_full: bool
+    ) -> Tuple[Token, int]:
         slot = self.store.get_slot(slot_id)
         if not slot:
             raise AllocationError(
@@ -139,12 +170,15 @@ class TokenAllocator:
         # Check capacity (emergency bypasses this)
         stats = self.store.get_slot_statistics(slot_id)
         is_emergency = source == TokenSource.EMERGENCY
+        status = TokenStatus.WAITING
         
         if not is_emergency and stats["available"] <= 0:
-            raise AllocationError(
-                f"Slot {slot_id} is at full capacity ({slot.max_capacity} tokens)",
-                "SLOT_FULL"
-            )
+            if not waitlist_if_full:
+                raise AllocationError(
+                    f"Slot {slot_id} is at full capacity ({slot.max_capacity} tokens)",
+                    "SLOT_FULL"
+                )
+            status = TokenStatus.WAITLISTED
         
         # Create the token
         token = self.store.create_token(
@@ -152,7 +186,8 @@ class TokenAllocator:
             patient_phone=patient_phone,
             slot_id=slot_id,
             source=source,
-            notes=notes
+            notes=notes,
+            status=status
         )
         
         if not token:
@@ -179,9 +214,13 @@ class TokenAllocator:
         1. Priority (lower value = higher priority = earlier position)
         2. Sequence number within same priority (FIFO)
         
-        Returns 1-based position (1 = next to be called).
+        Returns 1-based position (1 = next to be called). For a waitlisted
+        token, returns its position on the waitlist instead.
         """
-        waiting_tokens = self.store.get_waiting_tokens_by_priority(token.slot_id)
+        if token.status == TokenStatus.WAITLISTED:
+            waiting_tokens = self.store.get_waitlisted_tokens(token.slot_id)
+        else:
+            waiting_tokens = self.store.get_waiting_tokens_by_priority(token.slot_id)
         
         for i, t in enumerate(waiting_tokens):
             if t.id == token.id:
@@ -193,19 +232,36 @@ class TokenAllocator:
     # CANCELLATION HANDLING
     # =========================================================================
     
-    def cancel_token(self, token_id: str) -> Token:
+    def cancel_token(self, token_id: str) -> Tuple[Token, list[Token]]:
         """
         Cancel a token and handle reallocation.
+        
+        Returns: (cancelled_token, tokens_promoted_from_waitlist)
         
         Algorithm:
         1. Validate token exists and is cancellable
         2. Mark as cancelled
-        3. Check waitlist for this slot's doctor
-        4. Reallocate from waitlist if available
+        3. Promote from this slot's waitlist into the freed seat
         
         Trade-off: We don't automatically fill cancelled slots from
         other slots' overflow. This keeps the system simple and predictable.
         """
+        with self.store.lock:
+            return self._end_token(
+                token_id,
+                TokenStatus.CANCELLED,
+                allowed=[TokenStatus.WAITING, TokenStatus.CALLED, TokenStatus.WAITLISTED],
+                verb="cancelled",
+            )
+
+    def _end_token(
+        self,
+        token_id: str,
+        new_status: TokenStatus,
+        allowed: list[TokenStatus],
+        verb: str
+    ) -> Tuple[Token, list[Token]]:
+        """Shared cancel/no-show path: validate, update, refill from waitlist."""
         token = self.store.get_token(token_id)
         if not token:
             raise AllocationError(
@@ -213,51 +269,61 @@ class TokenAllocator:
                 "TOKEN_NOT_FOUND"
             )
         
-        # Only waiting/called tokens can be cancelled
-        if token.status not in [TokenStatus.WAITING, TokenStatus.CALLED]:
+        if token.status not in allowed:
             raise AllocationError(
-                f"Token {token_id} cannot be cancelled (status: {token.status.value})",
+                f"Token {token_id} cannot be {verb} (status: {token.status.value})",
                 "INVALID_STATUS"
             )
         
-        # Mark as cancelled
-        self.store.update_token_status(token_id, TokenStatus.CANCELLED)
+        self.store.update_token_status(token_id, new_status)
+        promoted = self._promote_from_waitlist(token.slot_id)
         
-        logger.info(f"Cancelled token {token.token_number}")
+        logger.info(
+            f"Token {token.token_number} {verb}; "
+            f"promoted {len(promoted)} from waitlist"
+        )
         
-        return token
-    
+        return token, promoted
+
+    def _promote_from_waitlist(self, slot_id: str) -> list[Token]:
+        """
+        Move waitlisted tokens into the queue while the slot has free seats.
+        
+        Promotion order is the same as queue order: priority, then FIFO.
+        Caller must hold the store lock.
+        """
+        promoted = []
+        while self.store.get_slot_statistics(slot_id).get("available", 0) > 0:
+            waitlist = self.store.get_waitlisted_tokens(slot_id)
+            if not waitlist:
+                break
+            nxt = waitlist[0]
+            self.store.update_token_status(nxt.id, TokenStatus.WAITING)
+            self._log_move("waitlist_promotion", nxt, slot_id, slot_id)
+            promoted.append(nxt)
+        return promoted
+
     # =========================================================================
     # NO-SHOW HANDLING
     # =========================================================================
     
-    def mark_no_show(self, token_id: str) -> Token:
+    def mark_no_show(self, token_id: str) -> Tuple[Token, list[Token]]:
         """
         Mark a token as no-show.
         
+        Returns: (token, tokens_promoted_from_waitlist)
+        
         Similar to cancellation but indicates patient didn't appear
-        rather than actively cancelling.
-        
-        This frees up the slot for other patients.
+        rather than actively cancelling. Frees the seat, which is offered
+        to the slot's waitlist.
         """
-        token = self.store.get_token(token_id)
-        if not token:
-            raise AllocationError(
-                f"Token {token_id} not found",
-                "TOKEN_NOT_FOUND"
+        with self.store.lock:
+            return self._end_token(
+                token_id,
+                TokenStatus.NO_SHOW,
+                allowed=[TokenStatus.WAITING, TokenStatus.CALLED],
+                verb="marked as no-show",
             )
-        
-        if token.status not in [TokenStatus.WAITING, TokenStatus.CALLED]:
-            raise AllocationError(
-                f"Token {token_id} cannot be marked as no-show (status: {token.status.value})",
-                "INVALID_STATUS"
-            )
-        
-        self.store.update_token_status(token_id, TokenStatus.NO_SHOW)
-        
-        logger.info(f"Marked token {token.token_number} as no-show")
-        
-        return token
     
     # =========================================================================
     # EMERGENCY INSERTION
@@ -290,6 +356,16 @@ class TokenAllocator:
         Trade-off: We bump the LOWEST priority token, not the LAST one.
         This ensures fair treatment within priority classes.
         """
+        with self.store.lock:
+            return self._insert_emergency_locked(patient_name, patient_phone, slot_id, notes)
+
+    def _insert_emergency_locked(
+        self,
+        patient_name: str,
+        patient_phone: str,
+        slot_id: str,
+        notes: Optional[str]
+    ) -> Tuple[Token, int, Optional[Token]]:
         slot = self.store.get_slot(slot_id)
         if not slot:
             raise AllocationError(
@@ -311,7 +387,7 @@ class TokenAllocator:
         bumped_token = None
         
         # If over capacity, try to bump lowest priority waiting token
-        if stats["active"] > slot.max_capacity:
+        if stats["booked"] > slot.max_capacity:
             bumped_token = self._attempt_bump(slot_id)
         
         logger.warning(
@@ -332,7 +408,11 @@ class TokenAllocator:
         Returns the bumped token if successful, None otherwise.
         """
         waiting = self.store.get_waiting_tokens_by_priority(slot_id)
-        waiting = [t for t in waiting if t.status == TokenStatus.WAITING]
+        # Never bump the emergency patient(s) themselves
+        waiting = [
+            t for t in waiting
+            if t.status == TokenStatus.WAITING and t.source != TokenSource.EMERGENCY
+        ]
         
         if not waiting:
             return None
@@ -356,14 +436,7 @@ class TokenAllocator:
         
         if next_slot:
             self.store.move_token_to_slot(token_to_bump.id, next_slot.id)
-            self._reallocation_log.append({
-                "type": "emergency_bump",
-                "token_id": token_to_bump.id,
-                "token_number": token_to_bump.token_number,
-                "from_slot": slot_id,
-                "to_slot": next_slot.id,
-                "timestamp": datetime.now().isoformat()
-            })
+            self._log_move("emergency_bump", token_to_bump, slot_id, next_slot.id)
             logger.info(
                 f"Bumped token {token_to_bump.token_number} from {slot_id} to {next_slot.id}"
             )
@@ -430,6 +503,15 @@ class TokenAllocator:
         
         In production, this would notify patients and ask for preference.
         """
+        with self.store.lock:
+            return self._handle_delay_locked(slot_id, delay_minutes, auto_reallocate)
+
+    def _handle_delay_locked(
+        self,
+        slot_id: str,
+        delay_minutes: int,
+        auto_reallocate: bool
+    ) -> Tuple[TimeSlot, list[Token]]:
         slot = self.store.mark_slot_delayed(slot_id, delay_minutes)
         if not slot:
             raise AllocationError(
@@ -484,14 +566,7 @@ class TokenAllocator:
             if stats["available"] > 0:
                 self.store.move_token_to_slot(token.id, next_slot.id)
                 reallocated.append(token)
-                self._reallocation_log.append({
-                    "type": "delay_reallocation",
-                    "token_id": token.id,
-                    "token_number": token.token_number,
-                    "from_slot": slot_id,
-                    "to_slot": next_slot.id,
-                    "timestamp": datetime.now().isoformat()
-                })
+                self._log_move("delay_reallocation", token, slot_id, next_slot.id)
         
         return reallocated
     
@@ -519,12 +594,16 @@ class TokenAllocator:
             slot=slot,
             total_tokens=stats["total"],
             waiting_count=stats["waiting"],
+            called_count=stats["called"],
             completed_count=stats["completed"],
             cancelled_count=stats["cancelled"],
             no_show_count=stats["no_show"],
+            waitlisted_count=stats["waitlisted"],
+            booked_count=stats["booked"],
             available_capacity=stats["available"],
             utilization_percent=stats["utilization"],
-            active_queue=active_queue
+            active_queue=active_queue,
+            waitlist=self.store.get_waitlisted_tokens(slot_id)
         )
     
     def get_doctor_summary(self, doctor_id: str, date: str) -> DoctorSummary:
@@ -593,11 +672,11 @@ class TokenAllocator:
     
     def get_reallocation_log(self) -> list[dict]:
         """Get the log of all reallocations performed."""
-        return self._reallocation_log.copy()
+        return self.store.get_reallocations()
     
     def clear_reallocation_log(self):
         """Clear the reallocation log."""
-        self._reallocation_log.clear()
+        self.store.clear_reallocations()
     
     # =========================================================================
     # TOKEN STATUS UPDATES
@@ -610,15 +689,25 @@ class TokenAllocator:
         Returns the called token or None if queue is empty.
         
         This marks the highest-priority waiting token as CALLED.
+        
+        Raises:
+            AllocationError: If the slot doesn't exist
         """
-        waiting = self.store.get_waiting_tokens_by_priority(slot_id)
-        waiting = [t for t in waiting if t.status == TokenStatus.WAITING]
-        
-        if not waiting:
-            return None
-        
-        next_token = waiting[0]  # Already sorted by priority
-        self.store.update_token_status(next_token.id, TokenStatus.CALLED)
+        with self.store.lock:
+            if not self.store.get_slot(slot_id):
+                raise AllocationError(
+                    f"Slot {slot_id} not found",
+                    "SLOT_NOT_FOUND"
+                )
+            
+            waiting = self.store.get_waiting_tokens_by_priority(slot_id)
+            waiting = [t for t in waiting if t.status == TokenStatus.WAITING]
+            
+            if not waiting:
+                return None
+            
+            next_token = waiting[0]  # Already sorted by priority
+            self.store.update_token_status(next_token.id, TokenStatus.CALLED)
         
         logger.info(f"Called token {next_token.token_number}")
         return next_token
@@ -629,6 +718,10 @@ class TokenAllocator:
         
         Typically called after consultation is finished.
         """
+        with self.store.lock:
+            return self._complete_locked(token_id)
+
+    def _complete_locked(self, token_id: str) -> Token:
         token = self.store.get_token(token_id)
         if not token:
             raise AllocationError(

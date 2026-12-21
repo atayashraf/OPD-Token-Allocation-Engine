@@ -15,7 +15,7 @@ API Design Principles:
 5. Meaningful HTTP status codes
 """
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Response, status
 from typing import Optional
 from datetime import datetime
 
@@ -28,6 +28,7 @@ from src.models import (
     CreateDoctorRequest,
     CreateSlotRequest,
     AllocateTokenRequest,
+    EmergencyRequest,
     MarkDelayRequest,
     TokenResponse,
     SlotStatusResponse,
@@ -353,8 +354,12 @@ async def allocate_token(request: AllocateTokenRequest):
       - `online`: Pre-booked online
       - `walk_in`: Walk-in at OPD desk
     - **notes**: Optional notes
+    - **waitlist_if_full**: If true and the slot is full, the token is
+      created with status `waitlisted` instead of returning 409. It moves
+      into the queue automatically when a cancellation or no-show frees a seat.
     
-    Returns the token with assigned token number and queue position.
+    Returns the token with assigned token number and queue position
+    (or waitlist position when waitlisted).
     
     Priority Order: Emergency > Paid > Follow-up > Online > Walk-in
     """
@@ -365,8 +370,20 @@ async def allocate_token(request: AllocateTokenRequest):
             patient_phone=request.patient_phone,
             slot_id=request.slot_id,
             source=request.source,
-            notes=request.notes
+            notes=request.notes,
+            waitlist_if_full=request.waitlist_if_full
         )
+        
+        if token.status == TokenStatus.WAITLISTED:
+            return TokenResponse(
+                token=token,
+                message=(
+                    f"Slot is full. Token {token.token_number} added to the waitlist "
+                    f"at position {position}"
+                ),
+                queue_position=position,
+                waitlisted=True
+            )
         
         return TokenResponse(
             token=token,
@@ -418,16 +435,18 @@ async def cancel_token(token_id: str):
     
     - **token_id**: Token's unique identifier
     
-    Only tokens with status WAITING or CALLED can be cancelled.
-    Cancellation frees up the slot capacity.
+    Tokens with status WAITING, CALLED or WAITLISTED can be cancelled.
+    Cancellation frees the seat; the next waitlisted patient (by priority,
+    then arrival) is promoted into it.
     """
     try:
         allocator = get_allocator()
-        token = allocator.cancel_token(token_id)
+        token, promoted = allocator.cancel_token(token_id)
         
         return TokenResponse(
             token=token,
-            message=f"Token {token.token_number} cancelled successfully"
+            message=f"Token {token.token_number} cancelled successfully",
+            promoted_from_waitlist=[t.token_number for t in promoted]
         )
     except AllocationError as e:
         raise handle_allocation_error(e)
@@ -449,15 +468,16 @@ async def mark_no_show(token_id: str):
     - **token_id**: Token's unique identifier
     
     Used when a patient doesn't appear when called.
-    This frees up the slot capacity.
+    This frees the seat, which is offered to the slot's waitlist.
     """
     try:
         allocator = get_allocator()
-        token = allocator.mark_no_show(token_id)
+        token, promoted = allocator.mark_no_show(token_id)
         
         return TokenResponse(
             token=token,
-            message=f"Token {token.token_number} marked as no-show"
+            message=f"Token {token.token_number} marked as no-show",
+            promoted_from_waitlist=[t.token_number for t in promoted]
         )
     except AllocationError as e:
         raise handle_allocation_error(e)
@@ -518,10 +538,7 @@ async def call_next_token(slot_id: str):
         token = allocator.call_next_token(slot_id)
         
         if not token:
-            raise HTTPException(
-                status_code=status.HTTP_204_NO_CONTENT,
-                detail=None
-            )
+            return Response(status_code=status.HTTP_204_NO_CONTENT)
         
         return TokenResponse(
             token=token,
@@ -545,19 +562,16 @@ async def call_next_token(slot_id: str):
         404: {"description": "Slot not found"}
     }
 )
-async def insert_emergency(
-    slot_id: str,
-    patient_name: str,
-    patient_phone: str,
-    notes: Optional[str] = None
-):
+async def insert_emergency(slot_id: str, request: EmergencyRequest):
     """
     Insert an emergency token with highest priority.
     
-    - **slot_id**: Target slot ID
+    - **slot_id**: Target slot ID (in the URL)
+    
+    JSON body:
     - **patient_name**: Patient's name
     - **patient_phone**: Contact number
-    - **notes**: Emergency details
+    - **notes**: Emergency details (optional)
     
     Emergency tokens:
     1. Always succeed (bypass capacity limits)
@@ -569,10 +583,10 @@ async def insert_emergency(
     try:
         allocator = get_allocator()
         emergency_token, position, bumped = allocator.insert_emergency(
-            patient_name=patient_name,
-            patient_phone=patient_phone,
+            patient_name=request.patient_name,
+            patient_phone=request.patient_phone,
             slot_id=slot_id,
-            notes=notes
+            notes=request.notes
         )
         
         response = {
@@ -591,3 +605,30 @@ async def insert_emergency(
         return response
     except AllocationError as e:
         raise handle_allocation_error(e)
+
+
+# =============================================================================
+# REALLOCATION HISTORY
+# =============================================================================
+
+@router.get(
+    "/reallocations",
+    response_model=list[dict],
+    summary="List token reallocations",
+)
+async def list_reallocations(
+    slot_id: Optional[str] = None,
+    doctor_id: Optional[str] = None
+):
+    """
+    History of tokens moved by the system, newest last.
+    
+    - **slot_id**: Only moves into or out of this slot (optional)
+    - **doctor_id**: Only moves involving this doctor's slots (optional)
+    
+    Each entry has a `type`:
+    - `emergency_bump`: moved to a later slot to make room for an emergency
+    - `delay_reallocation`: moved to a later slot because the doctor is running late
+    - `waitlist_promotion`: moved off the waitlist into the queue after a seat freed up
+    """
+    return get_data_store().get_reallocations(slot_id=slot_id, doctor_id=doctor_id)

@@ -40,7 +40,9 @@ class DataStore:
     """
     
     def __init__(self):
-        self._lock = threading.Lock()
+        # Re-entrant so the allocator can hold it across a whole
+        # check-then-write operation while store methods also take it.
+        self._lock = threading.RLock()
         
         # Primary storage - O(1) lookup by ID
         self._doctors: dict[str, Doctor] = {}
@@ -52,6 +54,9 @@ class DataStore:
         self._slot_counter = 0
         self._token_counter = 0
         self._sequence_counter = 0  # Global sequence for FIFO ordering
+
+        # History of tokens moved between slots or promoted off a waitlist
+        self._reallocations: list[dict] = []
         
         # Token number prefixes by source for easy identification
         self._token_prefixes = {
@@ -62,6 +67,11 @@ class DataStore:
             TokenSource.WALK_IN: "W",
         }
     
+    @property
+    def lock(self) -> threading.RLock:
+        """Lock for callers that must make several store calls atomically."""
+        return self._lock
+
     # =========================================================================
     # DOCTOR OPERATIONS
     # =========================================================================
@@ -188,7 +198,8 @@ class DataStore:
         patient_phone: str,
         slot_id: str,
         source: TokenSource,
-        notes: Optional[str] = None
+        notes: Optional[str] = None,
+        status: TokenStatus = TokenStatus.WAITING
     ) -> Optional[Token]:
         """
         Create a new token and add it to the slot.
@@ -220,7 +231,7 @@ class DataStore:
                 slot_id=slot_id,
                 source=source,
                 priority=SOURCE_TO_PRIORITY[source],
-                status=TokenStatus.WAITING,
+                status=status,
                 sequence_number=self._sequence_counter,
                 token_number=token_number,
                 notes=notes
@@ -303,12 +314,55 @@ class DataStore:
         """
         Get waiting tokens ordered by priority for queue display.
         
-        Excludes cancelled and no-show tokens by default.
+        Excludes cancelled, no-show, completed and waitlisted tokens by default.
         """
-        exclude = exclude_status or [TokenStatus.CANCELLED, TokenStatus.NO_SHOW, TokenStatus.COMPLETED]
+        exclude = exclude_status or [
+            TokenStatus.CANCELLED,
+            TokenStatus.NO_SHOW,
+            TokenStatus.COMPLETED,
+            TokenStatus.WAITLISTED,
+        ]
         
         tokens = self.get_slot_tokens(slot_id)
         return [t for t in tokens if t.status not in exclude]
+
+    def get_waitlisted_tokens(self, slot_id: str) -> list[Token]:
+        """Waitlisted tokens for a slot, in promotion order (priority, then FIFO)."""
+        return [
+            t for t in self.get_slot_tokens(slot_id)
+            if t.status == TokenStatus.WAITLISTED
+        ]
+
+    # =========================================================================
+    # REALLOCATION LOG
+    # =========================================================================
+
+    def add_reallocation(self, entry: dict) -> None:
+        """Record a token move or waitlist promotion."""
+        with self._lock:
+            self._reallocations.append(entry)
+
+    def get_reallocations(
+        self,
+        slot_id: Optional[str] = None,
+        doctor_id: Optional[str] = None
+    ) -> list[dict]:
+        """Reallocation history, optionally filtered by slot or doctor."""
+        entries = list(self._reallocations)
+        if slot_id:
+            entries = [e for e in entries if slot_id in (e["from_slot"], e["to_slot"])]
+        if doctor_id:
+            doctor = self._doctors.get(doctor_id)
+            slot_ids = set(doctor.slots) if doctor else set()
+            entries = [
+                e for e in entries
+                if e["from_slot"] in slot_ids or e["to_slot"] in slot_ids
+            ]
+        return entries
+
+    def clear_reallocations(self) -> None:
+        with self._lock:
+            self._reallocations.clear()
     
     # =========================================================================
     # STATISTICS & QUERIES
@@ -331,16 +385,19 @@ class DataStore:
         cancelled = sum(1 for t in tokens if t.status == TokenStatus.CANCELLED)
         no_show = sum(1 for t in tokens if t.status == TokenStatus.NO_SHOW)
         called = sum(1 for t in tokens if t.status == TokenStatus.CALLED)
+        waitlisted = sum(1 for t in tokens if t.status == TokenStatus.WAITLISTED)
         
-        # Active tokens = waiting + called (not cancelled/no-show/completed)
+        # Active tokens = still in the queue (waiting + called)
         active = waiting + called
         
-        # Available capacity considers only active tokens
-        # Cancelled and no-show slots are freed up
-        available = max(0, slot.max_capacity - active)
+        # Booked = everyone who holds or used a seat in this slot.
+        # Completed patients still count: max_capacity is the number of
+        # patients the slot can see, so a finished consultation must not
+        # reopen a seat. Cancelled and no-show tokens do free their seat.
+        booked = active + completed
+        available = max(0, slot.max_capacity - booked)
         
-        # Utilization based on active tokens
-        utilization = (active / slot.max_capacity * 100) if slot.max_capacity > 0 else 0
+        utilization = (booked / slot.max_capacity * 100) if slot.max_capacity > 0 else 0
         
         return {
             "total": len(tokens),
@@ -349,7 +406,9 @@ class DataStore:
             "completed": completed,
             "cancelled": cancelled,
             "no_show": no_show,
+            "waitlisted": waitlisted,
             "active": active,
+            "booked": booked,
             "available": available,
             "utilization": round(utilization, 2)
         }
@@ -364,6 +423,7 @@ class DataStore:
             self._doctors.clear()
             self._slots.clear()
             self._tokens.clear()
+            self._reallocations.clear()
             self._doctor_counter = 0
             self._slot_counter = 0
             self._token_counter = 0

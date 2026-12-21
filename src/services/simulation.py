@@ -519,10 +519,9 @@ class OPDSimulator:
         8. Consultations
         9. Generate summary
         """
-        self._log_event("SIMULATION", "=== STARTING FULL OPD SIMULATION ===")
-        
         # Reset for fresh simulation
         self.events.clear()
+        self._log_event("SIMULATION", "=== STARTING FULL OPD SIMULATION ===")
         
         # Run all phases
         self.setup_doctors_and_slots()
@@ -565,11 +564,22 @@ class OPDSimulator:
         )
 
 
+# Result of the most recent run, so the events endpoint can return it
+_last_result: Optional[SimulationResult] = None
+
+
 def run_simulation() -> SimulationResult:
     """
     Convenience function to run a full simulation.
     
     Returns SimulationResult with all metrics and logs.
     """
+    global _last_result
     simulator = OPDSimulator()
-    return simulator.run_full_simulation()
+    _last_result = simulator.run_full_simulation()
+    return _last_result
+
+
+def get_last_simulation() -> Optional[SimulationResult]:
+    """The result of the most recent simulation run, or None if none has run."""
+    return _last_result

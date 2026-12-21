@@ -61,7 +61,7 @@ A production-ready token allocation system with **elastic capacity management**.
 ### Key Behaviors
 
 1. **Emergency tokens** bypass capacity limits
-2. **Cancellations** free up slots for other patients
+2. **Cancellations** free up seats; the slot's waitlist is promoted automatically
 3. **Delays** may trigger automatic reallocation
 4. **Bumping** moves lowest-priority tokens when needed
     """,

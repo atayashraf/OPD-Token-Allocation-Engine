@@ -11,7 +11,7 @@ All models use Pydantic for validation and serialization.
 
 from datetime import datetime, time
 from typing import Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 from .enums import TokenSource, TokenStatus, TokenPriority
 
 
@@ -107,6 +107,25 @@ class CreateSlotRequest(BaseModel):
     max_capacity: int = Field(..., ge=1, le=50, description="Max tokens (1-50)")
     date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$", description="Date (YYYY-MM-DD)")
 
+    @field_validator("start_time", "end_time")
+    @classmethod
+    def _valid_time(cls, v: str) -> str:
+        # The pattern accepts "25:99"; make sure it is a real clock time.
+        datetime.strptime(v, "%H:%M")
+        return v
+
+    @field_validator("date")
+    @classmethod
+    def _valid_date(cls, v: str) -> str:
+        datetime.strptime(v, "%Y-%m-%d")
+        return v
+
+    @model_validator(mode="after")
+    def _end_after_start(self):
+        if self.end_time <= self.start_time:
+            raise ValueError("end_time must be after start_time")
+        return self
+
 
 class AllocateTokenRequest(BaseModel):
     """
@@ -119,6 +138,17 @@ class AllocateTokenRequest(BaseModel):
     slot_id: str = Field(..., description="Target slot ID")
     source: TokenSource = Field(..., description="Token source")
     notes: Optional[str] = Field(default=None, description="Additional notes")
+    waitlist_if_full: bool = Field(
+        default=False,
+        description="If the slot is full, put the patient on its waitlist instead of rejecting"
+    )
+
+
+class EmergencyRequest(BaseModel):
+    """Request schema for inserting an emergency token."""
+    patient_name: str = Field(..., min_length=1, description="Patient name")
+    patient_phone: str = Field(..., min_length=10, description="Contact number")
+    notes: Optional[str] = Field(default=None, description="Emergency details")
 
 
 class MarkDelayRequest(BaseModel):
@@ -134,7 +164,12 @@ class TokenResponse(BaseModel):
     """Response schema for token operations."""
     token: Token
     message: str
-    queue_position: Optional[int] = None
+    queue_position: Optional[int] = None  # Waitlist position if the token is waitlisted
+    waitlisted: bool = False
+    promoted_from_waitlist: list[str] = Field(
+        default_factory=list,
+        description="Token numbers moved off the waitlist because this action freed a seat"
+    )
 
 
 class SlotStatus(BaseModel):
@@ -149,12 +184,16 @@ class SlotStatus(BaseModel):
     slot: TimeSlot
     total_tokens: int
     waiting_count: int
+    called_count: int = 0
     completed_count: int
     cancelled_count: int
     no_show_count: int
+    waitlisted_count: int = 0
+    booked_count: int = 0  # waiting + called + completed: what counts against capacity
     available_capacity: int
     utilization_percent: float
     active_queue: list[Token]  # Ordered by priority, then sequence
+    waitlist: list[Token] = Field(default_factory=list)  # Ordered by priority, then sequence
 
 
 class SlotStatusResponse(BaseModel):

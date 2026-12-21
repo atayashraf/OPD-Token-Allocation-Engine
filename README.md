@@ -6,7 +6,8 @@ A production-ready backend service for hospital OPD (Out-Patient Department) tok
 
 - **Priority-based Token Allocation**: Emergency > Paid > Follow-up > Online > Walk-in
 - **Dynamic Capacity Management**: Hard limits with emergency override
-- **Automatic Reallocation**: Handles cancellations, no-shows, delays
+- **Waitlist**: Full slots can waitlist patients; cancellations and no-shows promote the next one automatically
+- **Automatic Reallocation**: Handles cancellations, no-shows, delays, with a queryable history
 - **Emergency Insertion**: Highest priority with optional bumping
 - **FIFO Fairness**: First-come-first-served within same priority
 - **Comprehensive Reporting**: Slot status and doctor summaries
@@ -29,6 +30,7 @@ opd-token-allocation-engine/
     └── api/
         ├── routes.py           # REST API endpoints
         └── simulation_routes.py # Simulation endpoints
+└── tests/                      # pytest suite (engine + HTTP API)
 ```
 
 ## Quick Start
@@ -85,7 +87,7 @@ python main.py
 | GET | `/api/v1/slots/{id}` | Get slot status |
 | POST | `/api/v1/slots/{id}/delay` | Mark slot as delayed |
 | POST | `/api/v1/slots/{id}/call-next` | Call next token |
-| POST | `/api/v1/slots/{id}/emergency` | Insert emergency token |
+| POST | `/api/v1/slots/{id}/emergency` | Insert emergency token (JSON body) |
 
 ### Tokens
 
@@ -97,12 +99,24 @@ python main.py
 | POST | `/api/v1/tokens/{id}/no-show` | Mark as no-show |
 | POST | `/api/v1/tokens/{id}/complete` | Mark as completed |
 
+`POST /api/v1/tokens` accepts `"waitlist_if_full": true`. When the slot is full the
+token is created with status `waitlisted` (instead of a 409) and moves into the queue
+automatically when a cancellation or no-show frees a seat. Cancel and no-show
+responses list any promoted tokens in `promoted_from_waitlist`.
+
+### Reallocations
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/v1/reallocations?slot_id=&doctor_id=` | History of emergency bumps, delay moves and waitlist promotions |
+
 ### Simulation
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | POST | `/api/v1/simulation/run` | Run full OPD simulation |
 | POST | `/api/v1/simulation/run-summary` | Run and get formatted summary |
+| GET | `/api/v1/simulation/events` | Event log of the last run |
 
 ## Priority System
 
@@ -154,7 +168,9 @@ curl -X POST http://localhost:8000/api/v1/tokens \
 ### Insert Emergency
 
 ```bash
-curl -X POST "http://localhost:8000/api/v1/slots/SLOT001/emergency?patient_name=Jane%20Doe&patient_phone=9876543211&notes=Chest%20pain"
+curl -X POST http://localhost:8000/api/v1/slots/SLOT001/emergency \
+  -H "Content-Type: application/json" \
+  -d '{"patient_name": "Jane Doe", "patient_phone": "9876543211", "notes": "Chest pain"}'
 ```
 
 ### Run Simulation
@@ -167,10 +183,15 @@ curl -X POST http://localhost:8000/api/v1/simulation/run-summary
 
 ### Token Allocation
 
-1. Validate slot exists and has capacity (emergency bypasses this)
-2. Assign priority based on token source
-3. Generate unique token number with source prefix (E=Emergency, P=Paid, etc.)
-4. Calculate queue position based on priority and sequence
+1. Validate slot exists and has capacity (emergency bypasses this).
+   Capacity counts waiting, called **and completed** tokens: a finished
+   consultation does not reopen a seat. Cancelled and no-show tokens do.
+   The check and the create run under one lock, so concurrent requests
+   cannot both take the last seat.
+2. If full: reject with 409, or waitlist when `waitlist_if_full` is set
+3. Assign priority based on token source
+4. Generate unique token number with source prefix (E=Emergency, P=Paid, etc.)
+5. Calculate queue position based on priority and sequence
 
 ### Emergency Handling
 
@@ -204,10 +225,10 @@ curl -X POST http://localhost:8000/api/v1/simulation/run-summary
 **Trade-off**: Walk-ins may experience frequent bumping  
 **Rationale**: Higher priority patients planned/paid ahead
 
-### 3. No Automatic Waitlist Filling
-**Decision**: Cancelled slots don't auto-fill from other slots  
-**Trade-off**: Possible underutilization  
-**Rationale**: Simpler, more predictable system
+### 3. Waitlist Is Per Slot
+**Decision**: A freed seat is filled only from the same slot's waitlist (priority, then FIFO), not from other slots' overflow  
+**Trade-off**: A seat can stay empty while another slot has a waitlist  
+**Rationale**: Patients chose a time; moving them across slots without consent causes confusion
 
 ### 4. In-Memory Storage
 **Decision**: Dictionary-based storage  
@@ -230,7 +251,9 @@ curl -X POST http://localhost:8000/api/v1/simulation/run-summary
 |-----------|------------------|
 | Emergency when slot is full | Bypasses capacity, bumps lowest-priority waiting token |
 | Multiple emergencies in same slot | All allocated; capacity can exceed limit temporarily |
-| Cancellation after allocation | Token marked cancelled, slot capacity freed |
+| Cancellation after allocation | Token marked cancelled, seat freed and offered to the slot's waitlist |
+| Slot full for a non-emergency | 409, or waitlisted when `waitlist_if_full` is set |
+| Concurrent bookings for the last seat | Capacity check and create are atomic; only one succeeds |
 | Doctor delay (≥30 min) | Auto-reallocates lowest-priority tokens to next slot |
 | No available slot for bumped token | Token stays in queue but emergency takes precedence |
 | Duplicate patient requests | Allowed (real-world: same patient, different visits) |
@@ -327,6 +350,13 @@ Add webhook/SMS integration for:
 - Event sourcing for audit trail
 
 ## Testing
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+Manual checks against a running server:
 
 ```bash
 # Run simulation endpoint
